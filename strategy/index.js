@@ -57,7 +57,7 @@ function quantiseWeights(vec) {
   const out = {};
   for (let i = 0; i < M; i++) {
     const q = Math.trunc(vec[i] * scale * GRID);
-    if (q !== 0) out[SYMBOLS[i]] = q / GRID;
+    out[SYMBOLS[i]] = q / GRID;
   }
   return out;
 }
@@ -240,7 +240,7 @@ export function createStrategy() {
   const target = new Array(M).fill(0);
   let reference = null;
   let rawHead = null;
-  let book = {};
+  let book = quantiseWeights(target);
 
   return {
     onBar(hour) {

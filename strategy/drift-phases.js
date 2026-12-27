@@ -1,5 +1,5 @@
 // Posterior of the eight slow drifts given every closed hour. A drift scales with the symbol's own volatility and fades over
-// months; a path has either none at all or all of one strength, on a short grid. A hidden regime turns the drifts up and
+// weeks; a path has either none at all or all of one strength, on a short grid. A hidden regime turns the drifts up and
 // down for days to weeks: the drifts and the course of the regime are estimated together. The phases weight the hours in
 // the posterior of the drifts, the drifts and the width of the bars say how well each stretch of hours fits either phase,
 // until both agree.
@@ -23,11 +23,44 @@ const STRONG = 1.35;
 const BLOCK = 6; // hours read as one
 const ROUNDS = 6;
 const LASTING = 0.75; // share of the present phase's excess that the coming days keep on average
-const FADING = 0.0005; // per hour: what an old hour still says about the drift of today
+const FADING = 0.003; // about ten days to halve the weight of an observation
+const EXTRA_INFO = 1.05; // modest increase in precision from the variance response
+
+// A shock raises subsequent conditional variance. If later closed bars were unusually
+// wide, some of the original move was more likely a shock than persistent drift.
+// Work backwards within the observed prefix only. The newest bar has no correction.
+function varianceScore(vol) {
+  const { n, beta, iv, mv, r, v, own, stress, shape, hod, lift, ok } = vol;
+  const carry = new Float64Array(M), correction = new Float64Array(M * n);
+  for (let t = n - 1; t >= 0; t--) {
+    const row = t * M, level = shape[hod[t]] * (stress[t] ? vol.stressed ** 2 : lift[t]);
+    let den = 1 / mv[t], num = 0;
+    for (let i = 0; i < M; i++) {
+      const w = beta[i] / iv[row + i];
+      den += w * beta[i];
+      num += w * r[row + i];
+    }
+    let common = 0;
+    for (let i = 0; i < M; i++) {
+      const j = row + i, b = beta[i], e = r[j] - b * num / den;
+      const base = own[i] * level, total = iv[j] + b * b * mv[t], z2 = r[j] ** 2 / total;
+      const own2 = (e * e + b * b / den) / iv[j];
+      const width = v[j] / total / (1 - 0.132 * z2 / (1 + 0.16 * z2));
+      const closeScore = (NU + 1) * own2 / (NU + own2) - 1;
+      const rangeScore = iv[j] / total * (Math.min(4, width) - 1);
+      correction[j] = -0.07 * e * carry[i] / base;
+      common += b * correction[j];
+      carry[i] = 0.877 * carry[i] + (ok[t] ? (closeScore + 3 * rangeScore) * base / iv[j] : 0);
+    }
+    // Project the correction back through the market estimate.
+    for (let i = 0; i < M; i++) correction[row + i] -= common * beta[i] / (iv[row + i] * den);
+  }
+  return correction;
+}
 
 // Adds one hour. The market move is taken out with its own uncertainty, Student weights tame the tails. JITOSOL is read as
 // its move beyond k * SOL, whose shock is its own; score and information are then carried back to both drifts.
-function addHour({ n, r, iv, mv, beta, own }, t, link, { score, info }) {
+function addHour({ n, r, iv, mv, beta, own }, t, link, { score, info }, correction) {
   const row = t * M, k = link * sqrt(iv[row + JITOSOL] / iv[row + SOL]), keep = exp(-FADING * (n - 1 - t));
   const y = r.slice(row, row + M), v = iv.slice(row, row + M), b = beta.slice(), w = new Float64Array(M).fill(1);
   y[JITOSOL] -= k * y[SOL];
@@ -49,16 +82,18 @@ function addHour({ n, r, iv, mv, beta, own }, t, link, { score, info }) {
   p[SOL] -= k * p[JITOSOL];
   const unit = own.map((x) => sqrt(keep * x / YEAR)), j = INFORMATION / v[JITOSOL];
   for (let i = 0, c = 0; i < M; i++) {
-    score[i] += sqrt(keep) * unit[i] * g[i];
-    for (let l = 0; l <= i; l++, c++) info[c] -= unit[i] * unit[l] * p[i] * p[l] / den;
-    info[c - 1] += unit[i] * unit[i] * (INFORMATION / v[i] + (i === SOL ? k * k * j : 0));
+    score[i] += sqrt(keep) * unit[i] * (g[i] + 1.2 * correction[row + i]);
+    const scale = EXTRA_INFO * unit[i];
+    for (let l = 0; l <= i; l++, c++) info[c] -= scale * unit[l] * p[i] * p[l] / den;
+    info[c - 1] += scale * unit[i] * (INFORMATION / v[i] + (i === SOL ? k * k * j : 0));
+    // The variance score adds no new observation of the pair's shared shock.
     if (i === SOL) info[c - 1 - SOL + JITOSOL] -= unit[JITOSOL] * unit[SOL] * k * j;
   }
 }
 
 // Scores and information of the drifts and the bars' log odds of a trend, summed over blocks inside or outside stress.
 function readBlocks(vol, link) {
-  const { n, ok, stress, odds } = vol, blocks = [];
+  const { n, ok, stress, odds } = vol, blocks = [], correction = varianceScore(vol);
   let block = null;
   for (let t = 0; t < n; t++) {
     if (!block || block.stressed !== stress[t] || block.hours === BLOCK) {
@@ -67,7 +102,7 @@ function readBlocks(vol, link) {
     }
     block.hours++;
     block.odds += odds[t];
-    if (ok[t]) addHour(vol, t, link, block);
+    if (ok[t]) addHour(vol, t, link, block, correction);
   }
   return blocks;
 }

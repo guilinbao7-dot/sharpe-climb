@@ -7,14 +7,14 @@ import { JITOSOL, readPair, SOL } from './pair.js';
 import { SYMBOLS } from './universe.js';
 import { barVariance, createVolatility } from './volatility.js';
 
-const { abs, cbrt, max, min, sqrt } = Math;
+const { abs, max, min, sqrt } = Math;
 const M = SYMBOLS.length;
 const WARMUP = 168;
 const WINDOW = 504; // scored hours
 const EVERY = 12; // hours between two decisions, besides the switches of the stress regime
-const AVERSION = 38; // risk aversion per unit of hourly variance
+const AVERSION = 25; // risk aversion per unit of hourly variance
 const REFERENCE = 55; // the same for the reference book, which keeps the result closer to it than an even share would
-const HOLD = 67; // hours over which a trade has to earn its cost, growing with the cube root of the prefix
+const HOLD = 67; // break-even horizon for a trade at the first decision
 const WIND_DOWN = 100; // hours before the end from which trades have less and less time to pay
 const STRESS_HOLD = 0.28;
 const STRESS_AVERSION = 1.3;
@@ -106,9 +106,12 @@ export function createJointBook() {
   function target(costs, reference) {
     vol.fit();
     const view = outlook(vol, forecast(vol), stressed), implied = impliedReturns(reference, view);
-    const aversion = AVERSION * (stressed ? STRESS_AVERSION : 1) + REFERENCE;
+    // Build the initial position while it has time to pay for entry. As the evidence
+    // accumulates, demand larger forecast changes before paying for another trade.
+    const maturity = min(1, elapsed / (2 * WARMUP));
+    const aversion = (AVERSION * (stressed ? STRESS_AVERSION : 1) + REFERENCE) * (0.7 + 0.6 * maturity);
     const left = min(1, max(0.1, (WINDOW - elapsed) / WIND_DOWN));
-    const hold = HOLD * cbrt((vol.n + 1) / WARMUP) * left * (stressed ? STRESS_HOLD : 1);
+    const hold = HOLD * sqrt(WARMUP / (vol.n + 1)) * left * (stressed ? STRESS_HOLD : 1);
     return bestBook({
       mu: view.mu.map((x, i) => x + REFERENCE * implied[i]), v: view.idio.map((x) => aversion * x), k: costs.map((c) => c / hold),
       held, beta: view.beta, factor: aversion * view.market, cross: aversion * view.shared,
